@@ -121,9 +121,12 @@ import {
   launchEmulator,
   powerOffEmulator,
   stopEmulator,
+  stopEmulatorBySerial,
   findRunning,
   listRunning,
   listPersistedRunning,
+  canRestart,
+  restartTargets,
 } from './core/emulator.ts';
 import {
   adbDevices,
@@ -1243,7 +1246,8 @@ export function registerIpc(): void {
         ? s.gpuMode
         : undefined;
     const cameraMode =
-      s.cameraMode && ['emulated', 'webcam', 'screen'].includes(s.cameraMode)
+      s.cameraMode &&
+      ['auto', 'emulated', 'webcam', 'screen'].includes(s.cameraMode)
         ? (s.cameraMode as Settings['cameraMode'])
         : undefined;
     const webcam =
@@ -1341,6 +1345,8 @@ export function registerIpc(): void {
       gpuMode: gpu,
       // 保存过设置即视为已确认图形后端选择，swiftshader 一次性迁移不再重复
       gpuSwiftshaderMigrated: true,
+      // 保存过设置即视为已确认相机来源选择，emulated 一次性迁移不再重复
+      cameraAutoMigrated: true,
       cameraMode,
       webcam,
       pillEnabled: pillOn,
@@ -2562,8 +2568,10 @@ export function registerIpc(): void {
     appendLog(loadAppSettings().dataRoot, `关闭虚拟机 ${avdName}`);
     return ok(true);
   });
-  // 相机来源等启动期参数改动后重启在册实例：设置须先落盘（调用方保证），
-  // 这里按当前设置逐台串行重启，避免并发抢端口
+  // 相机来源等启动期参数改动后重启在线实例：设置须先落盘（调用方保证），
+  // 这里按当前设置逐台串行重启，避免并发抢端口。范围与 emu:list 标出的
+  // restartable 同口径：本进程在册的全部，加上 adb 在线且能归属到作用域的
+  // 其余实例（应用重启前拉起的、外部启动的本应用虚拟机）
   let restartRunningBusy = false;
   handle('emu:restartRunning', async () => {
     // stop→launch 全程数秒：IPC 面暴露的并发调用会交错抢同一 avd 与端口
@@ -2585,27 +2593,59 @@ export function registerIpc(): void {
       settings.proxyEnabled && settings.proxyPort
         ? `http://127.0.0.1:${settings.proxyPort}`
         : undefined;
+    const launchOpts = {
+      gpu,
+      httpProxy,
+      camera: settings.cameraMode,
+      webcam: settings.webcam,
+    };
+    const running = listRunning();
+    // 注册表外实例的作用域：重启前落盘的注册表优先，其次唯一的同名虚拟机
+    const scopes = runningScopeMap(settings.dataRoot);
+    const owned = new Set(running.map((e) => e.serial));
+    const adb: {
+      serial: string;
+      state: string;
+      avdName?: string;
+      scopeKey?: string;
+    }[] = [];
+    for (const d of await adbDevices(sdk.adb).catch(() => [])) {
+      if (!d.serial.startsWith('emulator-') || owned.has(d.serial)) continue;
+      const avdName = await avdNameCached(sdk.adb, d.serial);
+      adb.push({
+        ...d,
+        avdName,
+        scopeKey:
+          scopes.get(d.serial) ??
+          (avdName ? loneAvdScope(settings.dataRoot, avdName) : undefined),
+      });
+    }
     const results: { avdName: string; ok: boolean; error?: string }[] = [];
-    for (const entry of listRunning()) {
+    for (const t of restartTargets(running, adb)) {
       const scope: Scope =
-        entry.scopeKey === 'shared'
+        t.scopeKey === 'shared'
           ? { kind: 'shared' }
-          : {
-              kind: 'project',
-              projectId: entry.scopeKey.slice('project:'.length),
-            };
-      await stopEmulator(sdk, entry);
+          : { kind: 'project', projectId: t.scopeKey.slice('project:'.length) };
+      if (t.entry) {
+        await stopEmulator(sdk, t.entry);
+      } else {
+        await stopEmulatorBySerial(sdk, t.serial, t.avdName);
+        // 新实例多半沿用同一 serial：列表轮询给旧实例补挂的崩溃监听必须先撤，
+        // 否则它重连到新实例，与新实例自带的监听重复入库
+        stopAndroidCrashWatch(t.serial);
+      }
       try {
-        await launchEmulator(sdk, settings.dataRoot, scope, entry.avdName, {
-          gpu,
-          httpProxy,
-          camera: settings.cameraMode,
-          webcam: settings.webcam,
-        });
-        results.push({ avdName: entry.avdName, ok: true });
+        await launchEmulator(
+          sdk,
+          settings.dataRoot,
+          scope,
+          t.avdName,
+          launchOpts,
+        );
+        results.push({ avdName: t.avdName, ok: true });
       } catch (e) {
         results.push({
-          avdName: entry.avdName,
+          avdName: t.avdName,
           ok: false,
           error: e instanceof Error ? e.message : String(e),
         });
@@ -2629,6 +2669,8 @@ export function registerIpc(): void {
       state: string;
       avdName?: string;
       scopeKey?: string;
+      /** 相机来源等启动期参数改动后能否由本应用重启，见 restartTargets */
+      restartable?: boolean;
       type: 'android' | 'harmonyos';
     }[] = [];
     if (sdk) {
@@ -2697,6 +2739,20 @@ export function registerIpc(): void {
       }
       // 非本实例拉起的在线实例补挂崩溃监听（本实例的已在拉起时挂好）
       const owned = new Set(listRunning().map((e) => e.serial));
+      // 可重启范围与 emu:restartRunning 同口径，设置页据此报确认框的台数。adb
+      // 状态取真实列表：仅注册表在册的实例在 result 里被补成了 device
+      const adbState = new Map(
+        devices.map((d) => [d.serial, d.state] as const),
+      );
+      for (const r of result) {
+        if (r.type !== 'android') continue;
+        r.restartable = canRestart({
+          owned: owned.has(r.serial),
+          adbOnline: adbState.get(r.serial) === 'device',
+          avdName: r.avdName,
+          scopeKey: r.scopeKey,
+        });
+      }
       for (const r of result) {
         if (r.type !== 'android' || r.state !== 'device' || !r.avdName) continue;
         if (owned.has(r.serial)) continue;

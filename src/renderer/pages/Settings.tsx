@@ -45,6 +45,13 @@ const SPEED_OPTIONS: { kbps: number; label: string }[] = [
   { kbps: 16384, label: '16 MB/s' },
 ];
 
+const CAMERA_OPTIONS: { value: CameraMode; label: string }[] = [
+  { value: 'auto', label: '自动（默认）' },
+  { value: 'emulated', label: '软件仿真' },
+  { value: 'screen', label: '识别 Windows 屏幕' },
+  { value: 'webcam', label: '调用 Windows 摄像头' },
+];
+
 /** 存储维护操作的确认弹窗文案 */
 const CONFIRM_META = {
   clearLogs: {
@@ -85,7 +92,7 @@ export function Settings({
   const [harmonyPath, setHarmonyPath] = useState('');
   const [javaPath, setJavaPath] = useState('');
   const [gpuMode, setGpuMode] = useState('');
-  const [cameraMode, setCameraMode] = useState<CameraMode>('emulated');
+  const [cameraMode, setCameraMode] = useState<CameraMode>('auto');
   const [webcam, setWebcam] = useState('webcam0');
   const [webcams, setWebcams] = useState<{ id: string; label: string }[]>([]);
   const [pillEnabled, setPillEnabled] = useState(true);
@@ -139,11 +146,11 @@ export function Settings({
       setHarmonyPath(env.settings.harmonySdkPath ?? env.harmony?.sdkRoot ?? '');
       setJavaPath(env.settings.javaPath ?? env.java ?? '');
       setGpuMode(env.settings.gpuMode ?? 'angle_indirect');
+      const savedCamera = env.settings.cameraMode;
       setCameraMode(
-        env.settings.cameraMode === 'webcam' ||
-          env.settings.cameraMode === 'screen'
-          ? env.settings.cameraMode
-          : 'emulated',
+        CAMERA_OPTIONS.some((o) => o.value === savedCamera)
+          ? (savedCamera as CameraMode)
+          : 'auto',
       );
       setWebcam(
         env.settings.webcam && /^webcam\d+$/.test(env.settings.webcam)
@@ -321,37 +328,46 @@ export function Settings({
     }
     const running = list.data.filter((d) => d.type !== 'harmonyos');
     if (running.length === 0) return;
+    // 只确认主进程会去重启的那些：其余的（归属无从判定、adb 不在线）不会被
+    // 动到，台数必须对得上，否则确认完落得一句"未发现可重启的虚拟机"
+    const targets = running.filter((d) => d.restartable);
+    const skipped = running.length - targets.length;
+    if (targets.length === 0) {
+      toast(`${skipped} 台运行中的虚拟机无法自动重启，请手动重启`);
+      return;
+    }
     if (
       !window.confirm(
-        `相机来源在虚拟机启动时生效，现在重启运行中的 ${running.length} 台 Android 虚拟机？`,
+        `相机来源在虚拟机启动时生效，现在重启运行中的 ${targets.length} 台 Android 虚拟机？${
+          skipped > 0 ? `另有 ${skipped} 台无法自动重启，请手动重启。` : ''
+        }`,
       )
     )
       return;
-    toast(`正在重启 ${running.length} 台虚拟机…`);
+    toast(`正在重启 ${targets.length} 台虚拟机…`);
     const r = await api.restartRunningEmus();
     if (!r.ok) {
       setError(r.error);
       return;
     }
-    if (r.data.length === 0) {
-      toast('未发现由本应用启动的虚拟机，请手动重启后生效');
-      return;
-    }
     const failed = r.data.filter((x) => !x.ok);
     toast(
-      failed.length
-        ? `${r.data.length - failed.length} 台已重启，${failed.length} 台失败：${failed[0]!.error ?? ''}`
-        : `已重启 ${r.data.length} 台虚拟机`,
+      r.data.length === 0
+        ? '运行中的虚拟机已退出，未重启'
+        : failed.length
+          ? `${r.data.length - failed.length} 台已重启，${failed.length} 台失败：${failed[0]!.error ?? ''}`
+          : `已重启 ${r.data.length} 台虚拟机`,
     );
   }
 
-  // 选了摄像头直通时拉取宿主摄像头列表（进入模拟器分区且切到 webcam 时）
+  // 选了摄像头直通时拉取宿主摄像头列表（进入模拟器分区且前置用摄像头时）
+  const frontIsWebcam = cameraMode === 'webcam' || cameraMode === 'auto';
   useEffect(() => {
-    if (section !== 'emulator' || cameraMode !== 'webcam') return;
+    if (section !== 'emulator' || !frontIsWebcam) return;
     void api.cameraWebcams().then((r) => {
       if (r.ok) setWebcams(r.data);
     });
-  }, [section, cameraMode]);
+  }, [section, frontIsWebcam]);
 
   const loadStorage = useCallback(() => {
     void api.storageInfo().then((r) => {
@@ -988,18 +1004,12 @@ export function Settings({
               <div style={{ width: 200 }}>
                 <Select
                   value={cameraMode}
-                  options={[
-                    { value: 'emulated', label: '软件仿真（默认）' },
-                    { value: 'screen', label: '识别 Windows 屏幕' },
-                    { value: 'webcam', label: '调用 Windows 摄像头' },
-                  ]}
-                  onChange={(v) =>
-                    void changeCameraSource({ cameraMode: v as CameraMode })
-                  }
+                  options={CAMERA_OPTIONS}
+                  onChange={(v) => void changeCameraSource({ cameraMode: v })}
                 />
               </div>
             </div>
-            {cameraMode === 'webcam' && (
+            {frontIsWebcam && (
               <div className="settings-row">
                 <span className="settings-row-label">摄像头设备</span>
                 <div style={{ width: 200 }}>

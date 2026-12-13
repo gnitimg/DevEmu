@@ -1,4 +1,4 @@
-﻿import { test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,6 +38,28 @@ test('settings cameraMode 往返保存加载', async () => {
   assert.equal(loadSettings(root).cameraMode, 'screen');
   saveSettings({ dataRoot: root, cameraMode: 'webcam' });
   assert.equal(loadSettings(root).cameraMode, 'webcam');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('settings 存量 emulated 未打迁移标记时一次性迁到 auto', async () => {
+  const root = tmpRoot();
+  // 旧 UI 默认值 emulated 随每次保存写入，并非用户主动选择
+  saveSettings({ dataRoot: root, cameraMode: 'emulated' });
+  assert.equal(loadSettings(root).cameraMode, 'auto');
+  assert.equal(loadSettings(root).cameraAutoMigrated, undefined);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('settings 打过迁移标记后 emulated 是用户主动选的，不再迁移', async () => {
+  const root = tmpRoot();
+  saveSettings({
+    dataRoot: root,
+    cameraMode: 'emulated',
+    cameraAutoMigrated: true,
+  });
+  const loaded = loadSettings(root);
+  assert.equal(loaded.cameraMode, 'emulated');
+  assert.equal(loaded.cameraAutoMigrated, true);
   fs.rmSync(root, { recursive: true, force: true });
 });
 

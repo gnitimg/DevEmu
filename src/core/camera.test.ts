@@ -1,10 +1,49 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cameraArgs, parseWebcamList, screenFeedPath } from './camera.ts';
+import {
+  cameraArgs,
+  parseWebcamList,
+  resolveCamera,
+  screenFeedPath,
+} from './camera.ts';
 
-test('cameraArgs emulated/缺省不加参数', () => {
-  assert.deepEqual(cameraArgs(undefined, 'C:\\x\\screen.jpg'), []);
+test('cameraArgs emulated 不加参数', () => {
   assert.deepEqual(cameraArgs('emulated', 'C:\\x\\screen.jpg'), []);
+});
+
+test('resolveCamera 未设置时按自动', () => {
+  assert.deepEqual(resolveCamera(undefined), {
+    mode: 'auto',
+    screenFeed: true,
+  });
+});
+
+test('resolveCamera 只有自动与屏幕来源的后置相机读屏幕画面', () => {
+  assert.deepEqual(resolveCamera('auto'), { mode: 'auto', screenFeed: true });
+  assert.deepEqual(resolveCamera('screen'), {
+    mode: 'screen',
+    screenFeed: true,
+  });
+  assert.deepEqual(resolveCamera('webcam'), {
+    mode: 'webcam',
+    screenFeed: false,
+  });
+  assert.deepEqual(resolveCamera('emulated'), {
+    mode: 'emulated',
+    screenFeed: false,
+  });
+});
+
+test('cameraArgs auto 前置直通指定摄像头，后置读屏幕画面文件', () => {
+  assert.deepEqual(
+    cameraArgs('auto', 'C:\\data\\camera\\screen.jpg', 'webcam1'),
+    [
+      '-camera-front',
+      'webcam1',
+      '-camera-back',
+      'imagefile:C:\\data\\camera\\screen.jpg',
+    ],
+  );
 });
 
 test('cameraArgs webcam 直通指定摄像头', () => {

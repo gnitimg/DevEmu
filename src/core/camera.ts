@@ -4,25 +4,45 @@ import type { CameraMode } from './types.ts';
 
 /**
  * 相机注入：按设置把 Windows 摄像头或屏幕画面接到 Android 模拟器的相机上。
- * - webcam：emulator 原生 webcam 直通（webcam0/webcam1...，由 -webcam-list 枚举）。
- *   选 OBS 等虚拟摄像头并把源设为屏幕采集，即可获得真正实时的屏幕画面。
- * - screen：emulator 的 imagefile 相机源；馈送进程持续截屏，虚拟机内应用每次
- *   打开相机都会重新读文件，取到的即当时最新的屏幕画面（该源不随打开中的
+ * - auto（缺省）：前置 webcam 直通，后置用屏幕画面——后置扫码时对着的就是 Windows 屏幕。
+ * - webcam：emulator 原生 webcam 直通（webcam0/webcam1...，由 -webcam-list 枚举），
+ *   前后置同一摄像头。选 OBS 等虚拟摄像头并把源设为屏幕采集，即可获得真正实时的屏幕画面。
+ * - screen：emulator 的 imagefile 相机源，前后置同一画面文件；馈送进程持续截屏，虚拟机内
+ *   应用每次打开相机都会重新读文件，取到的即当时最新的屏幕画面（该源不随打开中的
  *   相机逐帧刷新；官方 videofile 源在当前构建会崩溃，无法做帧序列轮播）。
  */
+
+export const DEFAULT_CAMERA_MODE: CameraMode = 'auto';
+
+/**
+ * 未设置时回落到缺省来源，并给出该来源是否有相机读取屏幕画面：有的话必须先起
+ * 截屏馈送再拉起模拟器
+ */
+export function resolveCamera(mode: CameraMode | undefined): {
+  mode: CameraMode;
+  screenFeed: boolean;
+} {
+  const resolved = mode ?? DEFAULT_CAMERA_MODE;
+  return {
+    mode: resolved,
+    screenFeed: resolved === 'auto' || resolved === 'screen',
+  };
+}
 
 export function screenFeedPath(dataRoot: string): string {
   return path.join(dataRoot, 'camera', 'screen.jpg');
 }
 
-/** 按相机来源生成 emulator 启动参数；emulated（缺省）不加参数 */
+/** 按相机来源生成 emulator 启动参数；emulated 不加参数。读屏幕画面的来源须传入画面文件路径 */
 export function cameraArgs(
-  mode: CameraMode | undefined,
+  mode: CameraMode,
   feedPath: string,
   webcamId = 'webcam0',
 ): string[] {
   if (mode === 'webcam')
     return ['-camera-front', webcamId, '-camera-back', webcamId];
+  if (mode === 'auto')
+    return ['-camera-front', webcamId, '-camera-back', `imagefile:${feedPath}`];
   if (mode === 'screen') {
     const arg = `imagefile:${feedPath}`;
     return ['-camera-front', arg, '-camera-back', arg];

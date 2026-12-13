@@ -89,7 +89,13 @@ export function loadSettings(dataRoot: string): Settings {
           ? 'angle_indirect'
           : parsed.gpuMode,
       gpuSwiftshaderMigrated: parsed.gpuSwiftshaderMigrated,
-      cameraMode: parsed.cameraMode,
+      // 旧 UI 默认值 emulated 被随保存写入：未标记迁移过的存量值一次性迁到 auto。
+      // 标记随任一次设置保存落盘，此后用户手动选回的软件仿真不再被迁移。
+      cameraMode:
+        !parsed.cameraAutoMigrated && parsed.cameraMode === 'emulated'
+          ? 'auto'
+          : parsed.cameraMode,
+      cameraAutoMigrated: parsed.cameraAutoMigrated,
       webcam: parsed.webcam,
       pillEnabled: parsed.pillEnabled,
       mediaDir: parsed.mediaDir,

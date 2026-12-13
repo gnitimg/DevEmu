@@ -1,8 +1,8 @@
 /** 作用域：项目隔离 或 设备池公共 */
 export type Scope = { kind: 'project'; projectId: string } | { kind: 'shared' };
 
-/** 虚拟机调用相机时的画面来源 */
-export type CameraMode = 'emulated' | 'webcam' | 'screen';
+/** 虚拟机调用相机时的画面来源；auto 为后置屏幕画面、前置宿主摄像头 */
+export type CameraMode = 'auto' | 'emulated' | 'webcam' | 'screen';
 
 export interface Settings {
   dataRoot: string;
@@ -14,9 +14,11 @@ export interface Settings {
   gpuMode?: string;
   /** 旧默认 swiftshader_indirect 全黑问题的一次性迁移标记（随任一次设置保存落盘） */
   gpuSwiftshaderMigrated?: boolean;
-  /** 相机画面来源（仅 Android 虚拟机），缺省 emulated */
+  /** 相机画面来源（仅 Android 虚拟机），缺省 auto */
   cameraMode?: CameraMode;
-  /** cameraMode=webcam 时使用的摄像头（webcam0/webcam1...），缺省 webcam0 */
+  /** 旧默认 emulated 一次性迁到 auto 的迁移标记（随任一次设置保存落盘） */
+  cameraAutoMigrated?: boolean;
+  /** 前置直通宿主摄像头时使用的摄像头（webcam0/webcam1...），缺省 webcam0 */
   webcam?: string;
   /** 模拟器操作中心（屏幕右侧药丸工具条），默认启用 */
   pillEnabled?: boolean;

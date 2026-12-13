@@ -7,10 +7,11 @@ import { run } from './exec.ts';
 import { scopeDirs, scopeEnv } from './env.ts';
 import { loadAppSettings } from './settings.ts';
 import { appendLog } from './log.ts';
-import { cameraArgs } from './camera.ts';
+import { cameraArgs, resolveCamera } from './camera.ts';
 import { stopLocation } from './location.ts';
 import { hasPendingStorageOp, prepareEmulatorSkin, readAvdConfig, WIPE_FLAG } from './avd.ts';
 import {
+  adbDevices,
   applyPortalProbes,
   installApk,
   preferCellularNetwork,
@@ -23,6 +24,7 @@ import { recordCrash } from './crashes.ts';
 import { watchAndroidCrashes } from './crashwatch.ts';
 import {
   getShellGeometry,
+  killEmulatorProcess,
   repositionEmulatorWindow,
   startWindowGuard,
 } from './win.ts';
@@ -143,6 +145,62 @@ export function findRunning(
   return running.get(`${avdName}@${scopeKey}`);
 }
 
+/**
+ * 相机来源等启动期参数改动后，在线实例能否由本应用停掉再拉起：要能定位到
+ * （作用域, 虚拟机名）才知道重新拉起哪一台；非本进程在册的（应用重启前拉起的、
+ * 外部启动的）没有 child 句柄，须经 adb 下发关机，adb 不在线就无从处置
+ */
+export function canRestart(inst: {
+  owned: boolean;
+  adbOnline: boolean;
+  avdName?: string;
+  scopeKey?: string;
+}): boolean {
+  return !!inst.avdName && !!inst.scopeKey && (inst.owned || inst.adbOnline);
+}
+
+export interface RestartTarget {
+  serial: string;
+  avdName: string;
+  scopeKey: string;
+  /** 本进程在册时有 child 句柄；没有的只能经 adb 关机 */
+  entry?: RunningEmu;
+}
+
+/**
+ * 重启目标，按 serial 去重、在册优先。与 emu:list 的可重启范围同口径：确认框
+ * 报的台数必须等于实际会去重启的台数。adb 条目须已解析出 avd 名与作用域归属
+ */
+export function restartTargets(
+  running: RunningEmu[],
+  adb: { serial: string; state: string; avdName?: string; scopeKey?: string }[],
+): RestartTarget[] {
+  const targets: RestartTarget[] = running.map((entry) => ({
+    serial: entry.serial,
+    avdName: entry.avdName,
+    scopeKey: entry.scopeKey,
+    entry,
+  }));
+  const owned = new Set(targets.map((t) => t.serial));
+  for (const d of adb) {
+    if (!d.serial.startsWith('emulator-') || owned.has(d.serial)) continue;
+    const { avdName, scopeKey } = d;
+    if (
+      !avdName ||
+      !scopeKey ||
+      !canRestart({
+        owned: false,
+        adbOnline: d.state === 'device',
+        avdName,
+        scopeKey,
+      })
+    )
+      continue;
+    targets.push({ serial: d.serial, avdName, scopeKey });
+  }
+  return targets;
+}
+
 function portFree(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const srv = net.createServer();
@@ -175,9 +233,9 @@ export interface LaunchOptions {
   noSnapshotLoad?: boolean;
   /** 设备网络代理，如 http://127.0.0.1:7890 */
   httpProxy?: string;
-  /** 相机画面来源（Android 虚拟机），缺省 emulated */
+  /** 相机画面来源（Android 虚拟机），缺省 auto */
   camera?: CameraMode;
-  /** camera=webcam 时使用的摄像头 id（webcam0/webcam1...），缺省 webcam0 */
+  /** 前置直通摄像头时使用的摄像头 id（webcam0/webcam1...），缺省 webcam0 */
   webcam?: string;
 }
 
@@ -377,14 +435,17 @@ async function startOnPort(
   if (coldBoot) args.push('-no-snapshot-load');
   let entry: RunningEmu;
   let child: ChildProcess;
+  const camera = resolveCamera(opts.camera);
   try {
-    // 相机来源：屏幕模式先启动截屏馈送，等首帧落盘再拉起模拟器（避免相机源读到空文件回退默认相机）
-    if (opts.camera === 'screen') {
+    // 相机来源：有相机读屏幕画面时先启动截屏馈送，等首帧落盘再拉起模拟器（避免相机源读到空文件回退默认相机）
+    if (camera.screenFeed) {
       const { startScreenFeed, screenFeedReady } = await import('./camera.ts');
-      args.push(...cameraArgs('screen', startScreenFeed(dataRoot)));
+      args.push(
+        ...cameraArgs(camera.mode, startScreenFeed(dataRoot), opts.webcam),
+      );
       await screenFeedReady();
     } else {
-      args.push(...cameraArgs(opts.camera, '', opts.webcam));
+      args.push(...cameraArgs(camera.mode, '', opts.webcam));
     }
     child = spawn(sdk.emulator, args, {
       env: { ...process.env, ...env },
@@ -463,7 +524,7 @@ async function startOnPort(
   return new Promise((resolve, reject) => {
     let settled = false;
     // 屏幕相机馈送随模拟器退出/启动失败而释放；exit 与 error 可能双发，只释放一次
-    let feedHeld = opts.camera === 'screen';
+    let feedHeld = camera.screenFeed;
     const releaseFeed = () => {
       if (!feedHeld) return;
       feedHeld = false;
@@ -600,6 +661,41 @@ export async function stopEmulator(
     await new Promise((r) => setTimeout(r, 500));
   }
   return true;
+}
+
+/**
+ * 注册表外在线实例的关机（应用重启前拉起的在册实例、外部启动的实例）：没有
+ * child 句柄可等 exit，emu kill 后以 adb 下线判定退出，超时按 avd 名强杀兜底。
+ * 快照休眠退出，与 stopEmulator 同语义，仅供停掉后随即重新拉起的场景
+ */
+export async function stopEmulatorBySerial(
+  sdk: SdkInfo,
+  serial: string,
+  avdName: string,
+): Promise<void> {
+  try {
+    await run(sdk.adb, ['-s', serial, 'emu', 'kill'], { timeoutMs: 8000 });
+  } catch {
+    // adb 不通就直接等下线
+  }
+  if (await waitAdbOffline(sdk.adb, serial, 40)) return;
+  await killEmulatorProcess(avdName).catch(() => undefined);
+  await waitAdbOffline(sdk.adb, serial, 20);
+}
+
+/** 轮询等设备从 adb 下线。查询异常按未下线处理：adb 瞬断时误判已退出，
+ *  随后的重新拉起会撞上仍在运行的旧实例 */
+async function waitAdbOffline(
+  adb: string,
+  serial: string,
+  rounds: number,
+): Promise<boolean> {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const after = await adbDevices(adb).catch(() => undefined);
+    if (after && !after.some((d) => d.serial === serial)) return true;
+  }
+  return false;
 }
 
 /** 真关机：guest 内 reboot -p 让系统断电，qemu 随 ACPI 关机退出且不落快照

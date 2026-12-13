@@ -23,6 +23,8 @@ export type EmuDevice = {
   avdName?: string;
   /** 'shared' 或 'project:<id>'；同名虚拟机可存在于不同作用域，运行态必须按它匹配 */
   scopeKey?: string;
+  /** 相机来源等启动期参数改动后，能否由本应用停掉再拉起 */
+  restartable?: boolean;
   type?: 'android' | 'harmonyos';
 };
 
